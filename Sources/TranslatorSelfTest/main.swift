@@ -93,5 +93,21 @@ do {
     }
 }
 
+// 10. GoogleTranslateService: clients5 fallback parsing & URL building
+do {
+    let jsonNested = #"[["Привет, мир","en"]]"#
+    let result1 = try GoogleTranslateService.parseClients5Response(Data(jsonNested.utf8))
+    expect(result1 == "Привет, мир", "clients5 nested format")
+
+    let jsonFlat = #"["Привет, мир"]"#
+    let result2 = try GoogleTranslateService.parseClients5Response(Data(jsonFlat.utf8))
+    expect(result2 == "Привет, мир", "clients5 flat format")
+
+    let url = GoogleTranslateService.buildClients5URL(for: "Hello", targetLanguage: "ru")
+    expect(url?.host == "clients5.google.com", "clients5 host")
+} catch {
+    expect(false, "Unexpected error in clients5 tests: \(error)")
+}
+
 print("Self-tests completed: \(passed) passed, \(failures) failed.")
 exit(failures == 0 ? 0 : 1)

@@ -20,12 +20,44 @@ public enum TranslationError: Error, LocalizedError, Equatable {
     }
 }
 
-/// Lightweight client for the free Google Translate public endpoint.
-public struct GoogleTranslateService: Sendable {
-    private let session: URLSession
+private actor TranslationCache {
+    private var storage: [String: String] = [:]
+    private let maxEntries = 200
 
-    public init(session: URLSession = .shared) {
-        self.session = session
+    func get(_ key: String) -> String? {
+        storage[key]
+    }
+
+    func set(_ value: String, for key: String) {
+        if storage.count >= maxEntries {
+            storage.removeAll(keepingCapacity: true)
+        }
+        storage[key] = value
+    }
+}
+
+/// Lightweight cookie-free client for Google Translate public endpoints with fallback and in-memory cache.
+public struct GoogleTranslateService: Sendable {
+    private static let userAgent =
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+
+    private let session: URLSession
+    private let cache = TranslationCache()
+
+    public init(session: URLSession? = nil) {
+        if let session {
+            self.session = session
+        } else {
+            let config = URLSessionConfiguration.ephemeral
+            config.httpShouldSetCookies = false
+            config.httpCookieAcceptPolicy = .never
+            config.httpCookieStorage = nil
+            config.urlCache = nil
+            config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            config.timeoutIntervalForRequest = 10
+            config.timeoutIntervalForResource = 15
+            self.session = URLSession(configuration: config)
+        }
     }
 
     public static func buildURL(for text: String, targetLanguage: String = "ru") -> URL? {
@@ -35,6 +67,17 @@ public struct GoogleTranslateService: Sendable {
             URLQueryItem(name: "sl", value: "auto"),
             URLQueryItem(name: "tl", value: targetLanguage),
             URLQueryItem(name: "dt", value: "t"),
+            URLQueryItem(name: "q", value: text)
+        ]
+        return components?.url
+    }
+
+    public static func buildClients5URL(for text: String, targetLanguage: String = "ru") -> URL? {
+        var components = URLComponents(string: "https://clients5.google.com/translate_a/t")
+        components?.queryItems = [
+            URLQueryItem(name: "client", value: "dict-chrome-ex"),
+            URLQueryItem(name: "sl", value: "auto"),
+            URLQueryItem(name: "tl", value: targetLanguage),
             URLQueryItem(name: "q", value: text)
         ]
         return components?.url
@@ -63,18 +106,67 @@ public struct GoogleTranslateService: Sendable {
         return result
     }
 
+    public static func parseClients5Response(_ data: Data) throws -> String {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [Any] else {
+            throw TranslationError.invalidResponse
+        }
+
+        // Format 1: [["Translated text", "en"]]
+        if let firstArray = root.first as? [Any],
+           let translated = firstArray.first as? String,
+           !translated.isEmpty {
+            return translated
+        }
+
+        // Format 2: ["Translated text"]
+        if let translated = root.first as? String,
+           !translated.isEmpty {
+            return translated
+        }
+
+        throw TranslationError.invalidResponse
+    }
+
     public func translate(_ text: String, to targetLanguage: String = "ru") async throws -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw TranslationError.emptyInput
         }
 
-        guard let url = Self.buildURL(for: trimmed, targetLanguage: targetLanguage) else {
+        let cacheKey = "\(targetLanguage)::\(trimmed)"
+        if let cached = await cache.get(cacheKey) {
+            return cached
+        }
+
+        guard let primaryURL = Self.buildURL(for: trimmed, targetLanguage: targetLanguage) else {
             throw TranslationError.invalidURL
         }
 
+        do {
+            let translated = try await performRequest(url: primaryURL, parser: Self.parseResponse)
+            await cache.set(translated, for: cacheKey)
+            return translated
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let primaryError {
+            // Fallback to clients5 endpoint (e.g. on HTTP 429 or transient errors).
+            guard let fallbackURL = Self.buildClients5URL(for: trimmed, targetLanguage: targetLanguage) else {
+                throw primaryError
+            }
+            let translated = try await performRequest(url: fallbackURL, parser: Self.parseClients5Response)
+            await cache.set(translated, for: cacheKey)
+            return translated
+        }
+    }
+
+    private func performRequest(
+        url: URL,
+        parser: (Data) throws -> String
+    ) async throws -> String {
         var request = URLRequest(url: url, timeoutInterval: 10)
-        request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+        request.httpShouldHandleCookies = false
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
 
         let data: Data
         let response: URLResponse
@@ -93,6 +185,6 @@ public struct GoogleTranslateService: Sendable {
             throw TranslationError.networkError("HTTP \(httpResponse.statusCode)")
         }
 
-        return try Self.parseResponse(data)
+        return try parser(data)
     }
 }
